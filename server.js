@@ -403,7 +403,7 @@ const HTML = `<!doctype html>
     async function loadHealth() {
       try {
         const data = await (await fetch("/health")).json();
-        $("uptime").textContent = "在线 · 已运行 " + data.uptimeSec + "s";
+        $("uptime").textContent = "在线 · 已运行 " + data.uptimeSec + "d";
       } catch {
         $("uptime").textContent = "健康检查异常";
       }
