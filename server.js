@@ -1,7 +1,14 @@
 const http = require("http");
+const https = require("https");
 
 const port = Number(process.env.PORT) || 3000;
 const appLabel = process.env.APP_LABEL || "DeployVera Free IP Probe";
+
+// 友情链接：在这里增删，格式 { name: "显示名", url: "https://..." }
+const FRIEND_LINKS = [
+  { name: "115网盘论坛", url: "https://115.nkk.de5.net/" },
+  { name: "GitHub 源码", url: "https://github.com/" },
+];
 
 function isPrivateIp(ip) {
   if (!ip) return true;
@@ -41,7 +48,8 @@ function getClientIp(req) {
 
 function fetchJson(url) {
   return new Promise((resolve, reject) => {
-    const req = http.get(url, { timeout: 5000 }, (res) => {
+    const lib = url.startsWith("https:") ? https : http;
+    const req = lib.get(url, { timeout: 5000, headers: { "User-Agent": "deployvera-ip-probe/2.0" } }, (res) => {
       let data = "";
       res.on("data", (chunk) => (data += chunk));
       res.on("end", () => {
@@ -64,6 +72,51 @@ function sendJson(res, status, obj) {
   res.end(JSON.stringify(obj, null, 2));
 }
 
+// IP 类型 & 来源判定 + 欺诈值/综合评分（启发式，规则公开）
+// 数据源：ip-api.com（proxy/hosting/mobile 标记）+ ipquery.io（is_vpn/is_proxy/is_tor/is_datacenter/risk_score）。
+function assessIntel(geo, risk) {
+  const flags = {
+    datacenter: Boolean(geo?.hosting || risk?.is_datacenter),
+    proxy: Boolean(geo?.proxy || risk?.is_proxy),
+    vpn: Boolean(risk?.is_vpn),
+    tor: Boolean(risk?.is_tor),
+    mobile: Boolean(geo?.mobile || risk?.is_mobile),
+  };
+
+  let type = "住宅宽带";
+  if (flags.tor) type = "Tor 出口节点";
+  else if (flags.vpn) type = "VPN";
+  else if (flags.proxy) type = "代理";
+  else if (flags.datacenter) type = "机房 / 托管";
+  else if (flags.mobile) type = "移动网络";
+
+  // 综合评分：满分 100，按风险特征扣分
+  let score = 100;
+  const deductions = [];
+  if (flags.datacenter) { score -= 40; deductions.push("机房IP -40"); }
+  if (flags.proxy) { score -= 30; deductions.push("代理 -30"); }
+  if (flags.vpn) { score -= 25; deductions.push("VPN -25"); }
+  if (flags.tor) { score -= 50; deductions.push("Tor -50"); }
+  const riskScore = Number(risk?.risk_score);
+  if (Number.isFinite(riskScore) && riskScore > 0) {
+    const d = Math.min(30, Math.round(riskScore * 0.3));
+    score -= d;
+    deductions.push(`风险分${riskScore} -${d}`);
+  }
+  score = Math.max(0, Math.min(100, score));
+
+  // 欺诈值：优先用 ipquery 风险分与本地扣分取高者，夹在 0-100
+  const fraud = Math.max(
+    0,
+    Math.min(100, Math.max(Number.isFinite(riskScore) ? riskScore : 0, 100 - score))
+  );
+
+  const quality =
+    score >= 80 ? "优质网络" : score >= 60 ? "良好网络" : score >= 40 ? "普通网络" : "高风险网络";
+
+  return { type, flags, fraud, score, quality, deductions };
+}
+
 const HTML = `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -80,6 +133,8 @@ const HTML = `<!doctype html>
       --accent: #38bdf8;
       --accent-2: #818cf8;
       --ok: #34d399;
+      --warn: #fbbf24;
+      --bad: #f87171;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -91,11 +146,11 @@ const HTML = `<!doctype html>
         radial-gradient(800px 500px at 85% 0%, rgba(129, 140, 248, 0.2), transparent 60%),
         var(--bg);
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       justify-content: center;
       padding: 24px;
     }
-    .wrap { width: 100%; max-width: 820px; }
+    .wrap { width: 100%; max-width: 860px; }
     .top {
       display: flex;
       justify-content: space-between;
@@ -128,24 +183,26 @@ const HTML = `<!doctype html>
       backdrop-filter: blur(16px);
       -webkit-backdrop-filter: blur(16px);
       box-shadow: 0 20px 60px rgba(0, 0, 0, 0.35);
+      margin-bottom: 16px;
     }
     .label { font-size: 13px; color: var(--muted); letter-spacing: 0.04em; margin-bottom: 8px; }
-    .ip-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      flex-wrap: wrap;
-      margin-bottom: 22px;
-    }
+    .score-row { display: flex; align-items: center; gap: 20px; flex-wrap: wrap; }
+    .score-num { font-size: 52px; font-weight: 800; line-height: 1; }
+    .score-num small { font-size: 16px; color: var(--muted); font-weight: 500; }
+    .verdict { font-size: 15px; line-height: 1.6; }
+    .verdict .q { font-weight: 700; }
+    .dual { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    @media (max-width: 680px) { .dual { grid-template-columns: 1fr; } }
+    .stack h3 { font-size: 14px; color: var(--muted); margin-bottom: 8px; font-weight: 600; }
     .ip {
-      font-size: clamp(28px, 5vw, 44px);
+      font-size: clamp(20px, 3.4vw, 28px);
       font-weight: 700;
       letter-spacing: -0.02em;
       background: linear-gradient(90deg, #ffffff, #bae6fd, #c7d2fe);
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
       word-break: break-all;
+      margin-bottom: 14px;
     }
     .btn {
       border: 1px solid var(--border);
@@ -164,12 +221,7 @@ const HTML = `<!doctype html>
       color: #0b1020;
       font-weight: 600;
     }
-    .search {
-      display: flex;
-      gap: 10px;
-      margin-bottom: 24px;
-      flex-wrap: wrap;
-    }
+    .search { display: flex; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
     .search input {
       flex: 1;
       min-width: 200px;
@@ -182,11 +234,7 @@ const HTML = `<!doctype html>
       outline: none;
     }
     .search input:focus { border-color: var(--accent); }
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-      gap: 12px;
-    }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
     .item {
       background: rgba(0, 0, 0, 0.22);
       border: 1px solid rgba(255, 255, 255, 0.08);
@@ -195,6 +243,16 @@ const HTML = `<!doctype html>
     }
     .item .k { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
     .item .v { font-size: 14px; font-weight: 500; word-break: break-word; }
+    .tag {
+      display: inline-block; padding: 1px 9px; border-radius: 999px;
+      font-size: 12px; font-weight: 600; margin-right: 6px;
+    }
+    .tag-good { background: rgba(52, 211, 153, 0.16); color: var(--ok); }
+    .tag-warn { background: rgba(251, 191, 36, 0.16); color: var(--warn); }
+    .tag-bad { background: rgba(248, 113, 113, 0.16); color: var(--bad); }
+    .tag-info { background: rgba(56, 189, 248, 0.16); color: var(--accent); }
+    .bar { height: 8px; background: rgba(255,255,255,0.08); border-radius: 999px; overflow: hidden; margin-top: 8px; }
+    .bar > i { display: block; height: 100%; border-radius: 999px; transition: width 0.6s ease; }
     .footer {
       margin-top: 16px;
       display: flex;
@@ -203,8 +261,12 @@ const HTML = `<!doctype html>
       color: var(--muted);
       flex-wrap: wrap;
       gap: 8px;
+      line-height: 1.7;
     }
     .err { color: #fca5a5; font-size: 13px; margin-bottom: 12px; min-height: 18px; }
+    .friend-links { text-align: center; font-size: 13px; color: var(--muted); padding: 4px 0 8px; }
+    .friend-links a { color: var(--muted); text-decoration: none; margin: 0 8px; transition: 0.2s ease; }
+    .friend-links a:hover { color: var(--accent); }
   </style>
 </head>
 <body>
@@ -215,64 +277,132 @@ const HTML = `<!doctype html>
     </div>
 
     <div class="card">
-      <div class="label">当前查询 IP</div>
-      <div class="ip-row">
-        <div class="ip" id="ipText">检测中...</div>
-        <button class="btn" id="copyBtn">复制 IP</button>
+      <div class="label">综合评分（双栈取低者）</div>
+      <div class="score-row">
+        <div class="score-num"><span id="scoreNum">-</span><small> / 100</small></div>
+        <div class="verdict" id="verdict">正在探测 IPv4 / IPv6 双出口…</div>
       </div>
+    </div>
 
+    <div class="dual">
+      <div class="card stack" id="card4"><h3>你的 IPv4 出口</h3><div class="ip">探测中…</div></div>
+      <div class="card stack" id="card6"><h3>你的 IPv6 出口</h3><div class="ip">探测中…</div></div>
+    </div>
+
+    <div class="card">
+      <div class="label">查任意 IP</div>
       <form class="search" id="searchForm">
-        <input id="ipInput" placeholder="输入任意 IPv4 / IPv6 地址查询（留空查询本机）" />
+        <input id="ipInput" placeholder="输入任意 IPv4 / IPv6 地址查询" />
         <button class="btn btn-primary" type="submit">查询 IP</button>
+        <button class="btn" type="button" id="copyBtn">复制报告</button>
       </form>
       <div class="err" id="errText"></div>
-
-      <div class="grid">
-        <div class="item"><div class="k">国家 / 地区</div><div class="v" id="country">-</div></div>
-        <div class="item"><div class="k">省 / 城市</div><div class="v" id="city">-</div></div>
-        <div class="item"><div class="k">运营商 (ISP)</div><div class="v" id="isp">-</div></div>
-        <div class="item"><div class="k">AS 编号 / 组织</div><div class="v" id="asn">-</div></div>
-        <div class="item"><div class="k">时区</div><div class="v" id="tz">-</div></div>
-        <div class="item"><div class="k">请求协议 / Host</div><div class="v" id="host">-</div></div>
-      </div>
-
+      <div id="searchResult"></div>
       <div class="footer">
-        <span>API 接口：<code>/api/ip</code> · 健康检查：<code>/health</code></span>
+        <span>API 接口：<code>/api/ip</code> · 健康检查：<code>/health</code><br>
+        评分规则：满分 100，机房 -40、代理 -30、VPN -25、Tor -50，风险分按 0.3 倍扣（上限 -30）；欺诈值取风险分与扣分高者。数据来自免费接口 ip-api.com + ipquery.io，为启发式估算。</span>
         <span id="timeText">-</span>
       </div>
+    </div>
+
+    <div class="friend-links">
+      友情链接：${FRIEND_LINKS.map((l) => `<a href="${l.url}" target="_blank" rel="noopener noreferrer">${l.name}</a>`).join("·")}
     </div>
   </div>
 
   <script>
     const $ = (id) => document.getElementById(id);
+    const results = {}; // {v4: data, v6: data}
 
-    async function queryIp(targetIp = "") {
-      $("errText").textContent = "";
-      $("ipText").textContent = "查询中...";
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+    function scoreColor(s) { return s >= 80 ? "var(--ok)" : s >= 50 ? "var(--warn)" : "var(--bad)"; }
+    function qualityTag(intel) {
+      const cls = intel.score >= 80 ? "tag-good" : intel.score >= 50 ? "tag-warn" : "tag-bad";
+      return '<span class="tag ' + cls + '">' + esc(intel.quality) + "</span>";
+    }
+
+    function renderStack(el, title, data) {
+      const g = data.geo || {};
+      const it = data.intel || {};
+      const rows = [
+        ["国家 / 地区", g.country || "-"],
+        ["省 / 城市", [g.region, g.city].filter(Boolean).join(" / ") || "-"],
+        ["运营商 (ISP)", g.isp || "-"],
+        ["AS 编号 / 组织", g.as || "-"],
+        ["IP 类型 & 来源", esc(it.type || "未知")],
+        ["网络类型", qualityTag(it) + (it.deductions?.length ? '<span class="tag tag-info">' + esc(it.deductions.join("、")) + "</span>" : "")],
+        ["欺诈值（估算）", (it.fraud ?? "-") + " / 100"],
+        ["时区", g.timezone || "-"],
+      ];
+      el.innerHTML =
+        "<h3>" + title + "</h3>" +
+        '<div class="ip">' + esc(data.ip) + "</div>" +
+        '<div class="grid">' +
+        '<div class="item"><div class="k">单栈评分</div><div class="v"><b style="color:' + scoreColor(it.score ?? 0) + '">' + (it.score ?? "-") + "</b> / 100" +
+        '<div class="bar"><i style="width:' + (it.score ?? 0) + "%;background:" + scoreColor(it.score ?? 0) + '"></i></div></div></div>' +
+        rows.map(([k, v]) => '<div class="item"><div class="k">' + k + '</div><div class="v">' + v + "</div></div>").join("") +
+        "</div>";
+    }
+
+    function updateVerdict() {
+      const stacks = [results.v4, results.v6].filter(Boolean);
+      if (!stacks.length) return;
+      const worst = Math.min(...stacks.map((d) => d.intel?.score ?? 100));
+      $("scoreNum").textContent = worst;
+      $("scoreNum").style.color = scoreColor(worst);
+      const parts = [];
+      if (results.v4) parts.push("IPv4 " + results.v4.intel.type + "（" + results.v4.intel.score + "分）");
+      else parts.push("IPv4 未检测到");
+      if (results.v6) parts.push("IPv6 " + results.v6.intel.type + "（" + results.v6.intel.score + "分）");
+      else parts.push("IPv6 未检测到");
+      let consistency = "";
+      if (results.v4 && results.v6) {
+        const sameCountry = results.v4.geo?.country === results.v6.geo?.country;
+        consistency = sameCountry ? "双栈同国家，未见明显分流。" : "双栈国家不同，可能走了分流/代理。";
+      }
+      const quality = worst >= 80 ? "优质网络" : worst >= 60 ? "良好网络" : worst >= 40 ? "普通网络" : "高风险网络";
+      $("verdict").innerHTML = '<span class="q">' + quality + "</span> · " + esc(parts.join("，")) + "。" + esc(consistency);
+      $("timeText").textContent = "更新时间：" + new Date().toLocaleString();
+    }
+
+    async function probeStack(key, elId, ipUrl, title) {
+      const el = $(elId);
       try {
-        const q = targetIp ? "?ip=" + encodeURIComponent(targetIp.trim()) : "";
-        const res = await fetch("/api/ip" + q);
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 8000);
+        const ip = (await (await fetch(ipUrl, { signal: ctrl.signal })).json()).ip;
+        clearTimeout(t);
+        const data = await (await fetch("/api/ip?ip=" + encodeURIComponent(ip))).json();
+        results[key] = data;
+        renderStack(el, title, data);
+      } catch (e) {
+        el.innerHTML = "<h3>" + title + '</h3><div class="ip">未检测到</div><div class="item"><div class="k">状态</div><div class="v">无此协议出口（网络不支持或被代理拦截）</div></div>';
+      }
+      updateVerdict();
+    }
+
+    async function queryIp(targetIp) {
+      $("errText").textContent = "";
+      $("searchResult").innerHTML = '<div class="label">查询中…</div>';
+      try {
+        const res = await fetch("/api/ip?ip=" + encodeURIComponent(targetIp.trim()));
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || "查询失败");
-
-        $("ipText").textContent = data.ip || "未知";
-        $("country").textContent = data.geo?.country || "-";
-        $("city").textContent = [data.geo?.region, data.geo?.city].filter(Boolean).join(" / ") || "-";
-        $("isp").textContent = data.geo?.isp || "-";
-        $("asn").textContent = data.geo?.as || "-";
-        $("tz").textContent = data.geo?.timezone || "-";
-        $("host").textContent = data.host || "-";
-        $("timeText").textContent = "更新时间：" + new Date(data.time).toLocaleString();
+        const holder = document.createElement("div");
+        renderStack(holder, "查询结果", data);
+        $("searchResult").innerHTML = "";
+        $("searchResult").appendChild(holder);
       } catch (e) {
-        $("ipText").textContent = "获取失败";
+        $("searchResult").innerHTML = "";
         $("errText").textContent = e.message;
       }
     }
 
     async function loadHealth() {
       try {
-        const res = await fetch("/health");
-        const data = await res.json();
+        const data = await (await fetch("/health")).json();
         $("uptime").textContent = "在线 · 已运行 " + data.uptimeSec + "s";
       } catch {
         $("uptime").textContent = "健康检查异常";
@@ -281,19 +411,25 @@ const HTML = `<!doctype html>
 
     $("searchForm").addEventListener("submit", (e) => {
       e.preventDefault();
-      queryIp($("ipInput").value);
+      const v = $("ipInput").value.trim();
+      if (v) queryIp(v);
     });
 
     $("copyBtn").addEventListener("click", async () => {
-      const ip = $("ipText").textContent.trim();
-      if (!ip || ip.includes("中") || ip.includes("失败")) return;
-      await navigator.clipboard.writeText(ip);
+      const lines = ["IP 检测报告 " + new Date().toLocaleString()];
+      for (const [k, name] of [["v4", "IPv4"], ["v6", "IPv6"]]) {
+        const d = results[k];
+        if (d) lines.push(name + ": " + d.ip + " | " + (d.geo?.country || "") + " " + (d.geo?.city || "") + " | " + d.intel.type + " | 欺诈值 " + d.intel.fraud + " | 评分 " + d.intel.score + " (" + d.intel.quality + ")");
+        else lines.push(name + ": 未检测到");
+      }
+      await navigator.clipboard.writeText(lines.join("\\n"));
       const old = $("copyBtn").textContent;
       $("copyBtn").textContent = "已复制 ✓";
       setTimeout(() => ($("copyBtn").textContent = old), 1500);
     });
 
-    queryIp();
+    probeStack("v4", "card4", "https://api4.ipify.org?format=json", "你的 IPv4 出口");
+    probeStack("v6", "card6", "https://api6.ipify.org?format=json", "你的 IPv6 出口");
     loadHealth();
     setInterval(loadHealth, 10000);
   </script>
@@ -316,23 +452,45 @@ const server = http.createServer(async (req, res) => {
     }
 
     let geo = null;
+    let risk = null;
     if (targetIp && !isPrivateIp(targetIp)) {
-      try {
-        const info = await fetchJson(
-          `http://ip-api.com/json/${encodeURIComponent(targetIp)}?lang=zh-CN&fields=status,message,country,regionName,city,isp,as,timezone,query`
-        );
-        if (info.status === "success") {
+      const [geoRes, riskRes] = await Promise.allSettled([
+        fetchJson(
+          `http://ip-api.com/json/${encodeURIComponent(targetIp)}?lang=zh-CN&fields=status,message,country,regionName,city,isp,as,timezone,proxy,hosting,mobile,query`
+        ),
+        fetchJson(`https://api.ipquery.io/${encodeURIComponent(targetIp)}`),
+      ]);
+      if (geoRes.status === "fulfilled" && geoRes.value.status === "success") {
+        const info = geoRes.value;
+        geo = {
+          country: info.country,
+          region: info.regionName,
+          city: info.city,
+          isp: info.isp,
+          as: info.as,
+          timezone: info.timezone,
+          proxy: Boolean(info.proxy),
+          hosting: Boolean(info.hosting),
+          mobile: Boolean(info.mobile),
+        };
+      }
+      if (riskRes.status === "fulfilled" && riskRes.value.risk) {
+        risk = riskRes.value.risk;
+        // ip-api 失败时用 ipquery 的归属地兜底
+        if (!geo && riskRes.value.location) {
+          const loc = riskRes.value.location;
           geo = {
-            country: info.country,
-            region: info.regionName,
-            city: info.city,
-            isp: info.isp,
-            as: info.as,
-            timezone: info.timezone
+            country: loc.country,
+            region: loc.state,
+            city: loc.city,
+            isp: riskRes.value.isp?.isp || "",
+            as: [riskRes.value.isp?.asn, riskRes.value.isp?.org].filter(Boolean).join(" "),
+            timezone: loc.timezone,
+            proxy: Boolean(risk.is_proxy),
+            hosting: Boolean(risk.is_datacenter),
+            mobile: Boolean(risk.is_mobile),
           };
         }
-      } catch {
-        geo = null;
       }
     }
 
@@ -342,8 +500,9 @@ const server = http.createServer(async (req, res) => {
       app: appLabel,
       ip: targetIp || "unknown",
       geo,
+      intel: assessIntel(geo, risk),
       host: displayHost,
-      time: new Date().toISOString()
+      time: new Date().toISOString(),
     });
   }
 
