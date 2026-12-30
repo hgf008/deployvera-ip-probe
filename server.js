@@ -73,7 +73,7 @@ function sendJson(res, status, obj) {
 }
 
 // IP 类型 & 来源判定 + 欺诈值/综合评分（启发式，规则公开）
-// 数据源：ip-api.com（proxy/hosting/mobile 标记）+ ipquery.io（is_vpn/is_proxy/is_tor/is_datacenter/risk_score）。
+// 数据源：ip-api.com（proxy/hosting/mobile 标记）+ ipquery.io（is_vpn/is_proxy/is_tor/is_datacenter/risk_score），均免费免注册。
 function assessIntel(geo, risk) {
   const flags = {
     datacenter: Boolean(geo?.hosting || risk?.is_datacenter),
@@ -367,18 +367,62 @@ const HTML = `<!doctype html>
       $("timeText").textContent = "更新时间：" + new Date().toLocaleString();
     }
 
-    async function probeStack(key, elId, ipUrl, title) {
-      const el = $(elId);
+    // 出口探测接口链：ipify 在部分网络（尤其国内直连）会被墙/超时，逐个回退；
+    // 最后兜底用本站 /api/ip（服务器看到的客户端 IP，至少保证 IPv4 能显示）。
+    const PROBE_URLS = {
+      v4: [
+        "https://api4.ipify.org?format=json",
+        "https://ipv4.icanhazip.com",
+        "https://v4.ident.me",
+        "https://api.ip.sb/ip",
+      ],
+      v6: [
+        "https://api6.ipify.org?format=json",
+        "https://ipv6.icanhazip.com",
+        "https://v6.ident.me",
+        "https://api.ip.sb/ip",
+      ],
+    };
+
+    async function fetchIpFrom(url) {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 6000);
       try {
-        const ctrl = new AbortController();
-        const t = setTimeout(() => ctrl.abort(), 8000);
-        const ip = (await (await fetch(ipUrl, { signal: ctrl.signal })).json()).ip;
+        const text = await (await fetch(url, { signal: ctrl.signal })).text();
         clearTimeout(t);
+        const m = text.match(/[a-fA-F0-9]{0,4}(?::[a-fA-F0-9]{0,4}){2,7}|\\d{1,3}(?:\\.\\d{1,3}){3}/);
+        return m ? m[0] : null;
+      } catch {
+        clearTimeout(t);
+        return null;
+      }
+    }
+
+    async function probeStack(key, elId, title) {
+      const el = $(elId);
+      let ip = null;
+      for (const url of PROBE_URLS[key]) {
+        ip = await fetchIpFrom(url);
+        if (ip && (key === "v6") === ip.includes(":")) break;
+        ip = null;
+      }
+      try {
+        if (!ip && key === "v4") {
+          // 兜底：本站服务器看到的客户端 IP
+          const data = await (await fetch("/api/ip")).json();
+          if (data.ip && data.ip !== "unknown" && !data.ip.includes(":")) {
+            results[key] = data;
+            renderStack(el, title, data);
+            updateVerdict();
+            return;
+          }
+        }
+        if (!ip) throw new Error("no ip");
         const data = await (await fetch("/api/ip?ip=" + encodeURIComponent(ip))).json();
         results[key] = data;
         renderStack(el, title, data);
       } catch (e) {
-        el.innerHTML = "<h3>" + title + '</h3><div class="ip">未检测到</div><div class="item"><div class="k">状态</div><div class="v">无此协议出口（网络不支持或被代理拦截）</div></div>';
+        el.innerHTML = "<h3>" + title + '</h3><div class="ip">未检测到</div><div class="item"><div class="k">状态</div><div class="v">无此协议出口（网络不支持，或探测接口被拦截）</div></div>';
       }
       updateVerdict();
     }
@@ -403,11 +447,11 @@ const HTML = `<!doctype html>
     async function loadHealth() {
       try {
         const data = await (await fetch("/health")).json();
-const s = data.uptimeSec;
-const d = Math.floor(s / 86400);
-const h = Math.floor((s % 86400) / 3600);
-const m = Math.floor((s % 3600) / 60);
-$("uptime").textContent = "在线 · 已运行 " + (d > 0 ? d + " 天 " : "") + h + " 小时 " + m + " 分";
+        const s = data.uptimeSec;
+        const d = Math.floor(s / 86400);
+        const h = Math.floor((s % 86400) / 3600);
+        const m = Math.floor((s % 3600) / 60);
+        $("uptime").textContent = "在线 · 已运行 " + (d > 0 ? d + " 天 " : "") + h + " 小时 " + m + " 分";
       } catch {
         $("uptime").textContent = "健康检查异常";
       }
@@ -432,8 +476,8 @@ $("uptime").textContent = "在线 · 已运行 " + (d > 0 ? d + " 天 " : "") + 
       setTimeout(() => ($("copyBtn").textContent = old), 1500);
     });
 
-    probeStack("v4", "card4", "https://api4.ipify.org?format=json", "你的 IPv4 出口");
-    probeStack("v6", "card6", "https://api6.ipify.org?format=json", "你的 IPv6 出口");
+    probeStack("v4", "card4", "你的 IPv4 出口");
+    probeStack("v6", "card6", "你的 IPv6 出口");
     loadHealth();
     setInterval(loadHealth, 10000);
   </script>
