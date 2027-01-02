@@ -1,7 +1,9 @@
 # deployvera-ip-probe
 IP probe demo for DeployVera free tier
 在原来的基础增加了IP 类型&来源 欺诈值 网络类型 综合评分 等等.
-# deployvera-ip-probe · IPTest
+
+
+
 
 现代 IP 检测工具箱，单文件零依赖（`server.js`），适合 DeployVera 免费层 / Docker 直接部署。
 
