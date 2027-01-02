@@ -1,8 +1,1 @@
-{
-  "name": "deployvera-ip-probe",
-  "version": "1.0.0",
-  "private": true,
-  "scripts": {
-    "start": "node server.js"
-  }
-}
+{"description":"IPTest 现代 IP 检测工具箱：IP 检测 / 分流测试 / DNS 泄露，单文件零依赖","name":"deployvera-ip-probe","private":true,"scripts":{"start":"node server.js"},"version":"2.0.0"}
